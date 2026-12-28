@@ -34,6 +34,27 @@ namespace LegionStability
 
         private static readonly Guid GUID_SUB_PROCESSOR = new Guid("54533251-82be-4824-96c1-47b60b740d00");
         private static readonly Guid GUID_PROCTHROTTLEMIN = new Guid("893dee8e-2bef-41e0-89c6-b55d0929964c");
+        private static readonly Guid GUID_CPMINCORES = new Guid("0cc5b647-c1df-4637-891a-dec35c318583");
+
+        private static readonly Guid GUID_SUB_SLEEP = new Guid("238c9fa8-0aad-41ed-83f4-97be242c8f20");
+        private static readonly Guid GUID_STANDBYIDLE = new Guid("29f6c1db-86da-48c5-9fdb-f2b67b1f44da");
+        private static readonly Guid GUID_UNATTENDSLEEP = new Guid("7bc4a2f9-d8fc-4469-b07b-33eb785aaca0");
+        private static readonly Guid GUID_ALLOWSTANDBY = new Guid("abfc2519-3608-4c2a-94ea-171b0ed546ab");
+
+        private static readonly Guid GUID_SUB_VIDEO = new Guid("7516b95f-f776-4464-8c53-06167f40cc99");
+        private static readonly Guid GUID_VIDEOIDLE = new Guid("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e");
+        private static readonly Guid GUID_VIDEOCONLOCK = new Guid("8ec4b3a5-6868-48c2-be75-4f3044be88a7");
+
+        private static readonly Guid GUID_SUB_BUTTONS = new Guid("4f971e89-eebd-4455-a8de-9e59040e7347");
+        private static readonly Guid GUID_LIDACTION = new Guid("5ca83367-6e45-459f-a27b-476b1d01c936");
+        private static readonly Guid GUID_PBUTTONACTION = new Guid("7648efa3-dd9c-4e3e-b566-50f929386280");
+        private static readonly Guid GUID_SBUTTONACTION = new Guid("96996bc0-ad50-47ec-923b-6f41874dd9eb");
+        private static readonly Guid GUID_UIBUTTON_ACTION = new Guid("a7066653-8d6c-40a8-910e-a1f54b84c7e5");
+
+        private static readonly Guid GUID_SUB_BATTERY = new Guid("e73a048d-bf27-4f12-9731-8b2076e8891f");
+        private static readonly Guid GUID_BATACTIONLOW = new Guid("d8742dcb-3e6a-4b3c-b3fe-374623cdcf06");
+        private static readonly Guid GUID_BATACTIONCRIT = new Guid("637ea02f-bbcb-4015-8e2c-a1c7b9c0b546");
+
         private static readonly Guid GUID_POWERSCHEME_PERSONALITY = new Guid("245d8541-3943-4422-b025-13a784f679b7");
         private static readonly Guid GUID_ACDC_POWER_SOURCE = new Guid("5d3e9a59-e9d5-4b00-a6bd-ff34ff516548");
 
@@ -152,6 +173,8 @@ namespace LegionStability
             {
                 string cmd = args[0].Trim().ToLowerInvariant();
                 uint target = ReadConfiguredMinPercent();
+                bool guardSleep = ReadConfiguredBool("GuardModernStandby", true);
+                bool guardCoreParking = ReadConfiguredBool("GuardCoreParking", true);
                 if (args.Length > 1)
                 {
                     uint parsed;
@@ -163,14 +186,14 @@ namespace LegionStability
 
                 if (cmd == "--apply-once")
                 {
-                    int changed = EnforceAllSchemes(target, true, "cli-apply-once");
-                    Console.WriteLine("Applied MinPercent=" + target + "% (schemes updated: " + changed + ")");
+                    int changed = EnforceAllSchemes(target, guardSleep, guardCoreParking, true, "cli-apply-once");
+                    Console.WriteLine("Applied MinPercent=" + target + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking + " (schemes updated: " + changed + ")");
                     return 0;
                 }
 
                 if (cmd == "--check")
                 {
-                    return PrintAndVerifyStatus(target);
+                    return PrintAndVerifyStatus(target, guardSleep, guardCoreParking);
                 }
             }
 
@@ -181,7 +204,9 @@ namespace LegionStability
         protected override void OnStart(string[] args)
         {
             uint minPct = ReadConfiguredMinPercent();
-            WriteLog("Service starting (MinPercent=" + minPct + "%)");
+            bool guardSleep = ReadConfiguredBool("GuardModernStandby", true);
+            bool guardCoreParking = ReadConfiguredBool("GuardCoreParking", true);
+            WriteLog("Service starting (MinPercent=" + minPct + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking + ")");
 
             SafeEnforce("startup");
 
@@ -332,7 +357,9 @@ namespace LegionStability
                 try
                 {
                     uint minPct = ReadConfiguredMinPercent();
-                    EnforceAllSchemes(minPct, false, reason);
+                    bool guardSleep = ReadConfiguredBool("GuardModernStandby", true);
+                    bool guardCoreParking = ReadConfiguredBool("GuardCoreParking", true);
+                    EnforceAllSchemes(minPct, guardSleep, guardCoreParking, false, reason);
                 }
                 catch (Exception ex)
                 {
@@ -371,10 +398,178 @@ namespace LegionStability
             return DefaultMinPercent;
         }
 
-        private static int EnforceAllSchemes(uint minPct, bool logNoop, string reason)
+        private static bool ReadConfiguredBool(string valueName, bool defaultValue)
         {
-            Guid subGroup = GUID_SUB_PROCESSOR;
-            Guid setting = GUID_PROCTHROTTLEMIN;
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(ConfigRegSubKey, false))
+                {
+                    if (key != null)
+                    {
+                        object raw = key.GetValue(valueName);
+                        if (raw != null)
+                        {
+                            return Convert.ToUInt32(raw) != 0;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return defaultValue;
+        }
+
+        private static bool EnforceFloorSetting(
+            Guid scheme,
+            Guid subGroup,
+            Guid setting,
+            uint minValue,
+            bool writeWhenReadFails,
+            string label,
+            List<string> changes)
+        {
+            Guid s = scheme;
+            Guid sg = subGroup;
+            Guid st = setting;
+            uint acVal = 0;
+            uint dcVal = 0;
+            uint rcAc = PowerReadACValueIndex(IntPtr.Zero, ref s, ref sg, ref st, out acVal);
+            uint rcDc = PowerReadDCValueIndex(IntPtr.Zero, ref s, ref sg, ref st, out dcVal);
+            bool modified = false;
+
+            if ((writeWhenReadFails && rcAc != ERROR_SUCCESS) || (rcAc == ERROR_SUCCESS && acVal < minValue))
+            {
+                uint wAc = PowerWriteACValueIndex(IntPtr.Zero, ref s, ref sg, ref st, minValue);
+                if (wAc == ERROR_SUCCESS)
+                {
+                    modified = true;
+                    changes.Add(label + ".AC:" + acVal + "->" + minValue);
+                }
+                else
+                {
+                    WriteLog("WARN: PowerWriteACValueIndex(" + label + "," + s + ") failed rc=" + wAc);
+                }
+            }
+
+            if ((writeWhenReadFails && rcDc != ERROR_SUCCESS) || (rcDc == ERROR_SUCCESS && dcVal < minValue))
+            {
+                uint wDc = PowerWriteDCValueIndex(IntPtr.Zero, ref s, ref sg, ref st, minValue);
+                if (wDc == ERROR_SUCCESS)
+                {
+                    modified = true;
+                    changes.Add(label + ".DC:" + dcVal + "->" + minValue);
+                }
+                else
+                {
+                    WriteLog("WARN: PowerWriteDCValueIndex(" + label + "," + s + ") failed rc=" + wDc);
+                }
+            }
+
+            return modified;
+        }
+
+        private static bool EnforceExactSetting(
+            Guid scheme,
+            Guid subGroup,
+            Guid setting,
+            uint expectedValue,
+            string label,
+            List<string> changes)
+        {
+            Guid s = scheme;
+            Guid sg = subGroup;
+            Guid st = setting;
+            uint acVal = 0;
+            uint dcVal = 0;
+            uint rcAc = PowerReadACValueIndex(IntPtr.Zero, ref s, ref sg, ref st, out acVal);
+            uint rcDc = PowerReadDCValueIndex(IntPtr.Zero, ref s, ref sg, ref st, out dcVal);
+            bool modified = false;
+
+            if (rcAc == ERROR_SUCCESS && acVal != expectedValue)
+            {
+                uint wAc = PowerWriteACValueIndex(IntPtr.Zero, ref s, ref sg, ref st, expectedValue);
+                if (wAc == ERROR_SUCCESS)
+                {
+                    modified = true;
+                    changes.Add(label + ".AC:" + acVal + "->" + expectedValue);
+                }
+                else
+                {
+                    WriteLog("WARN: PowerWriteACValueIndex(" + label + "," + s + ") failed rc=" + wAc);
+                }
+            }
+
+            if (rcDc == ERROR_SUCCESS && dcVal != expectedValue)
+            {
+                uint wDc = PowerWriteDCValueIndex(IntPtr.Zero, ref s, ref sg, ref st, expectedValue);
+                if (wDc == ERROR_SUCCESS)
+                {
+                    modified = true;
+                    changes.Add(label + ".DC:" + dcVal + "->" + expectedValue);
+                }
+                else
+                {
+                    WriteLog("WARN: PowerWriteDCValueIndex(" + label + "," + s + ") failed rc=" + wDc);
+                }
+            }
+
+            return modified;
+        }
+
+        private static bool EnforceRemapSetting(
+            Guid scheme,
+            Guid subGroup,
+            Guid setting,
+            uint badVal1,
+            bool hasBadVal2,
+            uint badVal2,
+            uint targetValue,
+            string label,
+            List<string> changes)
+        {
+            Guid s = scheme;
+            Guid sg = subGroup;
+            Guid st = setting;
+            uint acVal = 0;
+            uint dcVal = 0;
+            uint rcAc = PowerReadACValueIndex(IntPtr.Zero, ref s, ref sg, ref st, out acVal);
+            uint rcDc = PowerReadDCValueIndex(IntPtr.Zero, ref s, ref sg, ref st, out dcVal);
+            bool modified = false;
+
+            if (rcAc == ERROR_SUCCESS && (acVal == badVal1 || (hasBadVal2 && acVal == badVal2)))
+            {
+                uint wAc = PowerWriteACValueIndex(IntPtr.Zero, ref s, ref sg, ref st, targetValue);
+                if (wAc == ERROR_SUCCESS)
+                {
+                    modified = true;
+                    changes.Add(label + ".AC:" + acVal + "->" + targetValue);
+                }
+                else
+                {
+                    WriteLog("WARN: PowerWriteACValueIndex(" + label + "," + s + ") failed rc=" + wAc);
+                }
+            }
+
+            if (rcDc == ERROR_SUCCESS && (dcVal == badVal1 || (hasBadVal2 && dcVal == badVal2)))
+            {
+                uint wDc = PowerWriteDCValueIndex(IntPtr.Zero, ref s, ref sg, ref st, targetValue);
+                if (wDc == ERROR_SUCCESS)
+                {
+                    modified = true;
+                    changes.Add(label + ".DC:" + dcVal + "->" + targetValue);
+                }
+                else
+                {
+                    WriteLog("WARN: PowerWriteDCValueIndex(" + label + "," + s + ") failed rc=" + wDc);
+                }
+            }
+
+            return modified;
+        }
+
+        private static int EnforceAllSchemes(uint minPct, bool guardSleep, bool guardCoreParking, bool logNoop, string reason)
+        {
             Guid activeScheme = GetActiveSchemeGuid();
             List<Guid> schemes = EnumerateSchemes();
             if (activeScheme != Guid.Empty && !schemes.Contains(activeScheme))
@@ -387,50 +582,40 @@ namespace LegionStability
 
             foreach (Guid scheme in schemes)
             {
-                Guid s = scheme;
-                uint acVal = 0;
-                uint dcVal = 0;
-                uint rcAc = PowerReadACValueIndex(IntPtr.Zero, ref s, ref subGroup, ref setting, out acVal);
-                uint rcDc = PowerReadDCValueIndex(IntPtr.Zero, ref s, ref subGroup, ref setting, out dcVal);
+                List<string> changes = new List<string>();
 
-                bool modified = false;
-                uint prevAc = acVal;
-                uint prevDc = dcVal;
+                EnforceFloorSetting(scheme, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, minPct, true, "PROCTHROTTLEMIN", changes);
 
-                if (rcAc != ERROR_SUCCESS || acVal < minPct)
+                if (guardCoreParking)
                 {
-                    uint wAc = PowerWriteACValueIndex(IntPtr.Zero, ref s, ref subGroup, ref setting, minPct);
-                    if (wAc == ERROR_SUCCESS)
-                    {
-                        modified = true;
-                    }
-                    else
-                    {
-                        WriteLog("WARN: PowerWriteACValueIndex(" + s + ") failed rc=" + wAc);
-                    }
+                    EnforceFloorSetting(scheme, GUID_SUB_PROCESSOR, GUID_CPMINCORES, 100, false, "CPMINCORES", changes);
                 }
 
-                if (rcDc != ERROR_SUCCESS || dcVal < minPct)
+                if (guardSleep)
                 {
-                    uint wDc = PowerWriteDCValueIndex(IntPtr.Zero, ref s, ref subGroup, ref setting, minPct);
-                    if (wDc == ERROR_SUCCESS)
-                    {
-                        modified = true;
-                    }
-                    else
-                    {
-                        WriteLog("WARN: PowerWriteDCValueIndex(" + s + ") failed rc=" + wDc);
-                    }
+                    EnforceExactSetting(scheme, GUID_SUB_SLEEP, GUID_STANDBYIDLE, 0, "STANDBYIDLE", changes);
+                    EnforceExactSetting(scheme, GUID_SUB_SLEEP, GUID_UNATTENDSLEEP, 0, "UNATTENDSLEEP", changes);
+                    EnforceExactSetting(scheme, GUID_SUB_SLEEP, GUID_ALLOWSTANDBY, 0, "ALLOWSTANDBY", changes);
+                    EnforceExactSetting(scheme, GUID_SUB_VIDEO, GUID_VIDEOIDLE, 0, "VIDEOIDLE", changes);
+                    EnforceExactSetting(scheme, GUID_SUB_VIDEO, GUID_VIDEOCONLOCK, 0, "VIDEOCONLOCK", changes);
+
+                    // Remap Sleep actions to Hibernate only; preserve Do Nothing (0) and Shut Down (3).
+                    EnforceRemapSetting(scheme, GUID_SUB_BUTTONS, GUID_LIDACTION, 1, false, 0, 2, "LIDACTION", changes);
+                    EnforceRemapSetting(scheme, GUID_SUB_BUTTONS, GUID_PBUTTONACTION, 1, false, 0, 2, "PBUTTONACTION", changes);
+                    EnforceRemapSetting(scheme, GUID_SUB_BUTTONS, GUID_SBUTTONACTION, 1, false, 0, 2, "SBUTTONACTION", changes);
+                    EnforceRemapSetting(scheme, GUID_SUB_BUTTONS, GUID_UIBUTTON_ACTION, 0, false, 0, 1, "UIBUTTON_ACTION", changes);
+                    EnforceRemapSetting(scheme, GUID_SUB_BATTERY, GUID_BATACTIONLOW, 1, false, 0, 2, "BATACTIONLOW", changes);
+                    EnforceRemapSetting(scheme, GUID_SUB_BATTERY, GUID_BATACTIONCRIT, 0, true, 1, 2, "BATACTIONCRIT", changes);
                 }
 
-                if (modified)
+                if (changes.Count > 0)
                 {
                     updatedCount++;
-                    if (s == activeScheme)
+                    if (scheme == activeScheme)
                     {
                         activeSchemeModified = true;
                     }
-                    WriteLog("Restored (" + reason + ") scheme=" + s + " AC:" + prevAc + "->" + (prevAc < minPct ? minPct : prevAc) + "% DC:" + prevDc + "->" + (prevDc < minPct ? minPct : prevDc) + "%");
+                    WriteLog("Restored (" + reason + ") scheme=" + scheme + " " + string.Join(" ", changes.ToArray()));
                 }
             }
 
@@ -445,16 +630,25 @@ namespace LegionStability
             }
             else if (logNoop)
             {
-                WriteLog("Checked (" + reason + "): all " + schemes.Count + " scheme(s) already >= " + minPct + "%");
+                WriteLog("Checked (" + reason + "): all " + schemes.Count + " scheme(s) compliant (MinPercent=" + minPct + "%, GuardModernStandby=" + guardSleep + ", GuardCoreParking=" + guardCoreParking + ")");
             }
 
             return updatedCount;
         }
 
-        private static int PrintAndVerifyStatus(uint minPct)
+        private static bool CheckSetting(Guid active, Guid subGroup, Guid setting, string label, out uint acVal, out uint dcVal, out uint rcAc, out uint rcDc)
         {
-            Guid subGroup = GUID_SUB_PROCESSOR;
-            Guid setting = GUID_PROCTHROTTLEMIN;
+            Guid s = active;
+            Guid sg = subGroup;
+            Guid st = setting;
+            rcAc = PowerReadACValueIndex(IntPtr.Zero, ref s, ref sg, ref st, out acVal);
+            rcDc = PowerReadDCValueIndex(IntPtr.Zero, ref s, ref sg, ref st, out dcVal);
+            Console.WriteLine(label + " AC=" + acVal + " (rc=" + rcAc + ") DC=" + dcVal + " (rc=" + rcDc + ")");
+            return rcAc == ERROR_SUCCESS && rcDc == ERROR_SUCCESS;
+        }
+
+        private static int PrintAndVerifyStatus(uint minPct, bool guardSleep, bool guardCoreParking)
+        {
             Guid active = GetActiveSchemeGuid();
             if (active == Guid.Empty)
             {
@@ -462,17 +656,59 @@ namespace LegionStability
                 return 2;
             }
 
-            uint acVal = 0;
-            uint dcVal = 0;
-            uint rcAc = PowerReadACValueIndex(IntPtr.Zero, ref active, ref subGroup, ref setting, out acVal);
-            uint rcDc = PowerReadDCValueIndex(IntPtr.Zero, ref active, ref subGroup, ref setting, out dcVal);
+            Console.WriteLine("ActiveScheme=" + active + " TargetMin>=" + minPct + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking);
+            bool ok = true;
+            uint ac, dc, rcAc, rcDc;
 
-            Console.WriteLine("ActiveScheme=" + active + " AC=" + acVal + "% (rc=" + rcAc + ") DC=" + dcVal + "% (rc=" + rcDc + ") Target>=" + minPct + "%");
-            if (rcAc != ERROR_SUCCESS || rcDc != ERROR_SUCCESS || acVal < minPct || dcVal < minPct)
+            if (!CheckSetting(active, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, "PROCTHROTTLEMIN", out ac, out dc, out rcAc, out rcDc) ||
+                ac < minPct || dc < minPct)
             {
-                return 1;
+                ok = false;
             }
-            return 0;
+
+            if (guardCoreParking)
+            {
+                CheckSetting(active, GUID_SUB_PROCESSOR, GUID_CPMINCORES, "CPMINCORES", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac < 100) || (rcDc == ERROR_SUCCESS && dc < 100))
+                {
+                    ok = false;
+                }
+            }
+
+            if (guardSleep)
+            {
+                Guid[] zSub = new Guid[] { GUID_SUB_SLEEP, GUID_SUB_SLEEP, GUID_SUB_SLEEP, GUID_SUB_VIDEO, GUID_SUB_VIDEO };
+                Guid[] zSet = new Guid[] { GUID_STANDBYIDLE, GUID_UNATTENDSLEEP, GUID_ALLOWSTANDBY, GUID_VIDEOIDLE, GUID_VIDEOCONLOCK };
+                string[] zLbl = new string[] { "STANDBYIDLE", "UNATTENDSLEEP", "ALLOWSTANDBY", "VIDEOIDLE", "VIDEOCONLOCK" };
+                for (int i = 0; i < zSet.Length; i++)
+                {
+                    CheckSetting(active, zSub[i], zSet[i], zLbl[i], out ac, out dc, out rcAc, out rcDc);
+                    if ((rcAc == ERROR_SUCCESS && ac != 0) || (rcDc == ERROR_SUCCESS && dc != 0))
+                    {
+                        ok = false;
+                    }
+                }
+
+                CheckSetting(active, GUID_SUB_BUTTONS, GUID_LIDACTION, "LIDACTION", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac == 1) || (rcDc == ERROR_SUCCESS && dc == 1)) ok = false;
+
+                CheckSetting(active, GUID_SUB_BUTTONS, GUID_PBUTTONACTION, "PBUTTONACTION", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac == 1) || (rcDc == ERROR_SUCCESS && dc == 1)) ok = false;
+
+                CheckSetting(active, GUID_SUB_BUTTONS, GUID_SBUTTONACTION, "SBUTTONACTION", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac == 1) || (rcDc == ERROR_SUCCESS && dc == 1)) ok = false;
+
+                CheckSetting(active, GUID_SUB_BUTTONS, GUID_UIBUTTON_ACTION, "UIBUTTON_ACTION", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac == 0) || (rcDc == ERROR_SUCCESS && dc == 0)) ok = false;
+
+                CheckSetting(active, GUID_SUB_BATTERY, GUID_BATACTIONLOW, "BATACTIONLOW", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac == 1) || (rcDc == ERROR_SUCCESS && dc == 1)) ok = false;
+
+                CheckSetting(active, GUID_SUB_BATTERY, GUID_BATACTIONCRIT, "BATACTIONCRIT", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && (ac == 0 || ac == 1)) || (rcDc == ERROR_SUCCESS && (dc == 0 || dc == 1))) ok = false;
+            }
+
+            return ok ? 0 : 1;
         }
 
         private static Guid GetActiveSchemeGuid()

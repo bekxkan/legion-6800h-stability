@@ -6,6 +6,7 @@ param(
     [ValidateSet('Auto', 'Policy', 'Service', 'Both')]
     [string]$Mode = 'Auto',
 
+    [switch]$NoSleepGuard,
     [switch]$Uninstall,
     [switch]$Status
 )
@@ -19,10 +20,30 @@ $ServiceName = 'LegionPowerGuard'
 $LegacyTaskName = 'LegionPowerStability'
 $ConfigRegPath = 'HKLM:\SOFTWARE\LegionStability'
 $PolicyRegPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Power\PowerSettings\893dee8e-2bef-41e0-89c6-b55d0929964c'
+$FlyoutRegPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FlyoutMenuSettings'
 $CscPath = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 $SubProcessor = 'SUB_PROCESSOR'
 $ProcMinAlias = 'PROCTHROTTLEMIN'
+$CpMinCoresGuid = '0cc5b647-c1df-4637-891a-dec35c318583'
+$SubSleep = 'SUB_SLEEP'
+$StandbyIdleGuid = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'
+$UnattendSleepGuid = '7bc4a2f9-d8fc-4469-b07b-33eb785aaca0'
+$AllowStandbyGuid = 'abfc2519-3608-4c2a-94ea-171b0ed546ab'
+$SubVideo = 'SUB_VIDEO'
+$VideoIdleGuid = '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e'
+$VideoConLockGuid = '8ec4b3a5-6868-48c2-be75-4f3044be88a7'
+$SubButtons = 'SUB_BUTTONS'
+$LidActionGuid = '5ca83367-6e45-459f-a27b-476b1d01c936'
+$PButtonActionGuid = '7648efa3-dd9c-4e3e-b566-50f929386280'
+$SButtonActionGuid = '96996bc0-ad50-47ec-923b-6f41874dd9eb'
+$UiButtonActionGuid = 'a7066653-8d6c-40a8-910e-a1f54b84c7e5'
+$SubBattery = 'SUB_BATTERY'
+$BatLevelLowGuid = '8183ba9a-e910-48da-8769-14ae6dc1170a'
+$BatLevelReserveGuid = 'f3c5027d-cd16-4930-aa6b-90db844a8f00'
+$BatLevelCritGuid = '9a66d8d7-4ff7-4ef9-b5a2-5a326ca2a469'
+$BatActionLowGuid = 'd8742dcb-3e6a-4b3c-b3fe-374623cdcf06'
+$BatActionCritGuid = '637ea02f-bbcb-4015-8e2c-a1c7b9c0b546'
 
 function Test-IsAdmin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -67,6 +88,25 @@ function Get-ActivePowerValues {
     }
 }
 
+function Get-PowerSettingValues {
+    param(
+        [string]$Scheme = 'SCHEME_CURRENT',
+        [string]$SubGroup,
+        [string]$Setting
+    )
+    $out = (powercfg /qh $Scheme $SubGroup $Setting 2>$null | Out-String)
+    $hexMatches = [regex]::Matches($out, '0x[0-9a-fA-F]{8}')
+    if ($hexMatches.Count -lt 2) {
+        return $null
+    }
+    $acVal = [Convert]::ToUInt32($hexMatches[$hexMatches.Count - 2].Value, 16)
+    $dcVal = [Convert]::ToUInt32($hexMatches[$hexMatches.Count - 1].Value, 16)
+    return [pscustomobject]@{
+        AC = $acVal
+        DC = $dcVal
+    }
+}
+
 function Set-AllSchemesFloor {
     param([int]$Percent)
     foreach ($g in (Get-AllSchemeGuids)) {
@@ -75,6 +115,87 @@ function Set-AllSchemesFloor {
     }
     powercfg /setacvalueindex SCHEME_CURRENT $SubProcessor $ProcMinAlias $Percent | Out-Null
     powercfg /setdcvalueindex SCHEME_CURRENT $SubProcessor $ProcMinAlias $Percent | Out-Null
+    powercfg /setactive SCHEME_CURRENT | Out-Null
+}
+
+function Apply-SchemeGuards {
+    param(
+        [int]$Percent,
+        [bool]$GuardSleep
+    )
+    Set-AllSchemesFloor -Percent $Percent
+
+    $schemes = @(Get-AllSchemeGuids)
+    if ($schemes -notcontains 'SCHEME_CURRENT') {
+        $schemes += 'SCHEME_CURRENT'
+    }
+
+    if ($GuardSleep) {
+        powercfg /hibernate on | Out-Null
+    }
+
+    foreach ($g in $schemes) {
+        # Disable Core Parking on both AC and DC so Core 3 stays pinned cleanly
+        powercfg /setacvalueindex $g $SubProcessor $CpMinCoresGuid 100 | Out-Null
+        powercfg /setdcvalueindex $g $SubProcessor $CpMinCoresGuid 100 | Out-Null
+
+        if ($GuardSleep) {
+            # Block all automatic S0 Modern Standby entry timers and standby permission
+            foreach ($pair in @(
+                @($SubSleep, $StandbyIdleGuid),
+                @($SubSleep, $UnattendSleepGuid),
+                @($SubSleep, $AllowStandbyGuid),
+                @($SubVideo, $VideoIdleGuid),
+                @($SubVideo, $VideoConLockGuid)
+            )) {
+                powercfg /setacvalueindex $g $pair[0] $pair[1] 0 | Out-Null
+                powercfg /setdcvalueindex $g $pair[0] $pair[1] 0 | Out-Null
+            }
+
+            # Remap Sleep actions to Hibernate ONLY (never overwrite Do Nothing=0 or Shut Down=3)
+            foreach ($btnGuid in @($LidActionGuid, $PButtonActionGuid, $SButtonActionGuid)) {
+                $cur = Get-PowerSettingValues -Scheme $g -SubGroup $SubButtons -Setting $btnGuid
+                if ($null -ne $cur) {
+                    if ($cur.AC -eq 1) { powercfg /setacvalueindex $g $SubButtons $btnGuid 2 | Out-Null }
+                    if ($cur.DC -eq 1) { powercfg /setdcvalueindex $g $SubButtons $btnGuid 2 | Out-Null }
+                }
+            }
+            $ui = Get-PowerSettingValues -Scheme $g -SubGroup $SubButtons -Setting $UiButtonActionGuid
+            if ($null -ne $ui) {
+                if ($ui.AC -eq 0) { powercfg /setacvalueindex $g $SubButtons $UiButtonActionGuid 1 | Out-Null }
+                if ($ui.DC -eq 0) { powercfg /setdcvalueindex $g $SubButtons $UiButtonActionGuid 1 | Out-Null }
+            }
+            $batLow = Get-PowerSettingValues -Scheme $g -SubGroup $SubBattery -Setting $BatActionLowGuid
+            if ($null -ne $batLow) {
+                if ($batLow.AC -eq 1) { powercfg /setacvalueindex $g $SubBattery $BatActionLowGuid 2 | Out-Null }
+                if ($batLow.DC -eq 1) { powercfg /setdcvalueindex $g $SubBattery $BatActionLowGuid 2 | Out-Null }
+            }
+            $batCrit = Get-PowerSettingValues -Scheme $g -SubGroup $SubBattery -Setting $BatActionCritGuid
+            if ($null -ne $batCrit) {
+                if ($batCrit.AC -eq 0 -or $batCrit.AC -eq 1) { powercfg /setacvalueindex $g $SubBattery $BatActionCritGuid 2 | Out-Null }
+                if ($batCrit.DC -eq 0 -or $batCrit.DC -eq 1) { powercfg /setdcvalueindex $g $SubBattery $BatActionCritGuid 2 | Out-Null }
+            }
+
+            # Ensure safe critical battery hibernate threshold on DC (Low >= Reserve >= Crit)
+            $lvlLow = Get-PowerSettingValues -Scheme $g -SubGroup $SubBattery -Setting $BatLevelLowGuid
+            $lvlRes = Get-PowerSettingValues -Scheme $g -SubGroup $SubBattery -Setting $BatLevelReserveGuid
+            $lvlCrit = Get-PowerSettingValues -Scheme $g -SubGroup $SubBattery -Setting $BatLevelCritGuid
+            if ($null -ne $lvlCrit -and $lvlCrit.DC -lt 7) {
+                $newLow = if ($null -ne $lvlLow -and $lvlLow.DC -gt 12) { [int]$lvlLow.DC } else { 12 }
+                $newRes = if ($null -ne $lvlRes -and $lvlRes.DC -gt 10) { [int]$lvlRes.DC } else { 10 }
+                powercfg /setdcvalueindex $g $SubBattery $BatLevelLowGuid $newLow | Out-Null
+                powercfg /setdcvalueindex $g $SubBattery $BatLevelReserveGuid $newRes | Out-Null
+                powercfg /setdcvalueindex $g $SubBattery $BatLevelCritGuid 7 | Out-Null
+            }
+        }
+    }
+
+    if ($GuardSleep) {
+        New-Item -Path $FlyoutRegPath -Force | Out-Null
+        New-ItemProperty -Path $FlyoutRegPath -Name 'ShowSleepOption' -Value 0 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $FlyoutRegPath -Name 'ShowHibernateOption' -Value 1 -PropertyType DWord -Force | Out-Null
+    }
+
     powercfg /setactive SCHEME_CURRENT | Out-Null
 }
 
@@ -143,8 +264,11 @@ function Show-Status {
     Write-Host "=== Legion 6800H Stability Status ==="
     Write-Host ("OS       : {0} (Build {1}, Edition={2}, SKU={3})" -f $ed.Caption, $ed.BuildNumber, $ed.EditionID, $ed.SKU)
 
-    $cfgVal = (Get-ItemProperty -Path $ConfigRegPath -Name MinPercent -ErrorAction SilentlyContinue).MinPercent
-    Write-Host ("Config   : MinPercent={0}" -f ($(if ($cfgVal) { "$cfgVal%" } else { "not set" })))
+    $cfg = Get-ItemProperty -Path $ConfigRegPath -ErrorAction SilentlyContinue
+    $cfgVal = if ($cfg) { $cfg.MinPercent } else { $null }
+    $guardSleep = if ($cfg -and $null -ne $cfg.GuardModernStandby) { ([int]$cfg.GuardModernStandby -ne 0) } else { $true }
+    $guardParking = if ($cfg -and $null -ne $cfg.GuardCoreParking) { ([int]$cfg.GuardCoreParking -ne 0) } else { $true }
+    Write-Host ("Config   : MinPercent={0}, GuardModernStandby={1}, GuardCoreParking={2}" -f ($(if ($cfgVal) { "$cfgVal%" } else { "not set" })), $guardSleep, $guardParking)
 
     $pol = Get-ItemProperty -Path $PolicyRegPath -ErrorAction SilentlyContinue
     if ($pol) {
@@ -170,6 +294,59 @@ function Show-Status {
         Write-Host ("Active   : PROCTHROTTLEMIN AC={0}% DC={1}%" -f $vals.ACPercent, $vals.DCPercent)
     } else {
         Write-Host "Active   : Unable to parse PROCTHROTTLEMIN"
+    }
+
+    $cp = Get-PowerSettingValues -SubGroup $SubProcessor -Setting $CpMinCoresGuid
+    if ($cp) {
+        Write-Host ("Parking  : CPMINCORES AC={0}% DC={1}%" -f $cp.AC, $cp.DC)
+        if ($guardParking -and ($cp.AC -lt 100 -or $cp.DC -lt 100)) {
+            Write-Warning "Core parking is enabled (CPMINCORES < 100%)."
+        }
+    }
+
+    $stby = Get-PowerSettingValues -SubGroup $SubSleep -Setting $StandbyIdleGuid
+    $unat = Get-PowerSettingValues -SubGroup $SubSleep -Setting $UnattendSleepGuid
+    $alw  = Get-PowerSettingValues -SubGroup $SubSleep -Setting $AllowStandbyGuid
+    $vid  = Get-PowerSettingValues -SubGroup $SubVideo -Setting $VideoIdleGuid
+    $vlck = Get-PowerSettingValues -SubGroup $SubVideo -Setting $VideoConLockGuid
+    $lid  = Get-PowerSettingValues -SubGroup $SubButtons -Setting $LidActionGuid
+    $pbtn = Get-PowerSettingValues -SubGroup $SubButtons -Setting $PButtonActionGuid
+    $sbtn = Get-PowerSettingValues -SubGroup $SubButtons -Setting $SButtonActionGuid
+    $ubtn = Get-PowerSettingValues -SubGroup $SubButtons -Setting $UiButtonActionGuid
+    $bcritL = Get-PowerSettingValues -SubGroup $SubBattery -Setting $BatLevelCritGuid
+    $bcritA = Get-PowerSettingValues -SubGroup $SubBattery -Setting $BatActionCritGuid
+    $fly = Get-ItemProperty -Path $FlyoutRegPath -ErrorAction SilentlyContinue
+    $showSleep = if ($fly -and $null -ne $fly.ShowSleepOption) { $fly.ShowSleepOption } else { 'unset' }
+    $showHib   = if ($fly -and $null -ne $fly.ShowHibernateOption) { $fly.ShowHibernateOption } else { 'unset' }
+
+    if ($stby -and $unat -and $alw -and $vid -and $vlck) {
+        Write-Host ("Standby  : STANDBYIDLE={0}/{1} UNATTENDSLEEP={2}/{3} ALLOWSTANDBY={4}/{5} VIDEOIDLE={6}/{7} VIDEOCONLOCK={8}/{9} (AC/DC)" -f $stby.AC, $stby.DC, $unat.AC, $unat.DC, $alw.AC, $alw.DC, $vid.AC, $vid.DC, $vlck.AC, $vlck.DC)
+    }
+    if ($lid -and $pbtn -and $sbtn -and $ubtn) {
+        Write-Host ("Buttons  : LID={0}/{1} PBTN={2}/{3} SBTN={4}/{5} UIBTN={6}/{7} (AC/DC)" -f $lid.AC, $lid.DC, $pbtn.AC, $pbtn.DC, $sbtn.AC, $sbtn.DC, $ubtn.AC, $ubtn.DC)
+    }
+    if ($bcritL -and $bcritA) {
+        Write-Host ("Battery  : BATLEVELCRIT DC={0}% BATACTIONCRIT DC={1}" -f $bcritL.DC, $bcritA.DC)
+    }
+    Write-Host ("StartMenu: ShowSleepOption={0}, ShowHibernateOption={1}" -f $showSleep, $showHib)
+
+    $s0Warnings = @()
+    if ($stby -and ($stby.AC -ne 0 -or $stby.DC -ne 0)) { $s0Warnings += 'STANDBYIDLE!=0' }
+    if ($unat -and ($unat.AC -ne 0 -or $unat.DC -ne 0)) { $s0Warnings += 'UNATTENDSLEEP!=0' }
+    if ($alw  -and ($alw.AC  -ne 0 -or $alw.DC  -ne 0)) { $s0Warnings += 'ALLOWSTANDBY!=0' }
+    if ($vid  -and ($vid.AC  -ne 0 -or $vid.DC  -ne 0)) { $s0Warnings += 'VIDEOIDLE!=0' }
+    if ($vlck -and ($vlck.AC -ne 0 -or $vlck.DC -ne 0)) { $s0Warnings += 'VIDEOCONLOCK!=0' }
+    if ($lid  -and ($lid.AC  -eq 1 -or $lid.DC  -eq 1)) { $s0Warnings += 'LIDACTION=Sleep' }
+    if ($pbtn -and ($pbtn.AC -eq 1 -or $pbtn.DC -eq 1)) { $s0Warnings += 'PBUTTONACTION=Sleep' }
+    if ($sbtn -and ($sbtn.AC -eq 1 -or $sbtn.DC -eq 1)) { $s0Warnings += 'SBUTTONACTION=Sleep' }
+    if ($ubtn -and ($ubtn.AC -eq 0 -or $ubtn.DC -eq 0)) { $s0Warnings += 'UIBUTTON_ACTION=Sleep' }
+    $hibFile = Test-Path -LiteralPath 'C:\hiberfil.sys'
+    $hibEnabled = ((Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled -eq 1) -or $hibFile
+    if (-not $hibEnabled) { $s0Warnings += 'HibernateDisabled' }
+    if ($s0Warnings.Count -gt 0) {
+        Write-Warning ("S0 Modern Standby entry path(s) open: " + ($s0Warnings -join ', '))
+    } else {
+        Write-Host "[OK] S0 Modern Standby entry paths are blocked (Hibernate enabled)."
     }
 
     $cs = Get-CStateSummary
@@ -205,17 +382,28 @@ if ($Uninstall) {
         Remove-Item -LiteralPath $ConfigRegPath -Recurse -Force -ErrorAction SilentlyContinue
         Write-Host "[CLEANUP] Removed HKLM:\SOFTWARE\LegionStability."
     }
+    if (Test-Path -LiteralPath $FlyoutRegPath) {
+        New-ItemProperty -Path $FlyoutRegPath -Name 'ShowSleepOption' -Value 1 -PropertyType DWord -Force | Out-Null
+        Write-Host "[CLEANUP] Restored Start Menu ShowSleepOption=1."
+    }
+    powercfg /setacvalueindex SCHEME_CURRENT $SubSleep $AllowStandbyGuid 1 | Out-Null
+    powercfg /setdcvalueindex SCHEME_CURRENT $SubSleep $AllowStandbyGuid 1 | Out-Null
+    powercfg /setactive SCHEME_CURRENT | Out-Null
+    Write-Host "[INFO] Restored ALLOWSTANDBY=1 on active scheme. Power scheme timeouts were left safe (run 'powercfg -restoredefaultschemes' to reset all defaults)."
     Write-Host "[DONE] Guard removed. Files in $InstallDir (if any remain) can be deleted manually."
     return
 }
 
-Write-Host "=== Installing Legion 6800H Stability Guard (Mode=$Mode, MinPercent=$MinPercent%) ==="
+$GuardModernStandby = (-not $NoSleepGuard)
+Write-Host "=== Installing Legion 6800H Stability Guard (Mode=$Mode, MinPercent=$MinPercent%, GuardModernStandby=$GuardModernStandby) ==="
 $ed = Get-WindowsEditionInfo
 Write-Host ("OS: {0} (Edition={1}, SupportsPolicy={2})" -f $ed.Caption, $ed.EditionID, $ed.SupportsPolicy)
 
 New-Item -Path $InstallDir -ItemType Directory -Force | Out-Null
 New-Item -Path $ConfigRegPath -Force | Out-Null
 New-ItemProperty -Path $ConfigRegPath -Name 'MinPercent' -Value $MinPercent -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path $ConfigRegPath -Name 'GuardModernStandby' -Value ([int]$GuardModernStandby) -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path $ConfigRegPath -Name 'GuardCoreParking' -Value 1 -PropertyType DWord -Force | Out-Null
 
 $scriptPath = $MyInvocation.MyCommand.Path
 $scriptRoot = if ([string]::IsNullOrWhiteSpace($scriptPath)) { '' } else { Split-Path -Parent $scriptPath }
@@ -241,7 +429,7 @@ foreach ($fileName in @('LegionPowerGuard.cs', 'install.ps1', 'Check_Status.bat'
 }
 
 Remove-LegacyTaskAndFiles
-Set-AllSchemesFloor -Percent $MinPercent
+Apply-SchemeGuards -Percent $MinPercent -GuardSleep $GuardModernStandby
 
 $usePolicy = $false
 $useService = $false
@@ -255,7 +443,10 @@ if ($Mode -eq 'Policy') {
     $usePolicy = $true
     $useService = $true
 } else {
-    if ($ed.SupportsPolicy) {
+    if ($GuardModernStandby) {
+        # Policy only covers PROCTHROTTLEMIN, not STANDBYIDLE/VIDEOIDLE/CPMINCORES across schemes
+        $useService = $true
+    } elseif ($ed.SupportsPolicy) {
         $usePolicy = $true
     } else {
         $useService = $true
@@ -343,10 +534,50 @@ if ($useService) {
         }
     }
     if (-not $restored) {
-        Set-AllSchemesFloor -Percent $MinPercent
+        Apply-SchemeGuards -Percent $MinPercent -GuardSleep $GuardModernStandby
         throw "Live service self-test did not restore PROCTHROTTLEMIN to $MinPercent% within 3.75s."
     }
     Write-Host "[OK] Live self-test passed: service instantaneously restored PROCTHROTTLEMIN to >= $MinPercent%."
+
+    if ($GuardModernStandby) {
+        Write-Host "[TEST] Probing live service restoration (STANDBYIDLE DC 600 -> 0)..."
+        powercfg /setdcvalueindex SCHEME_CURRENT $SubSleep $StandbyIdleGuid 600 | Out-Null
+        powercfg /setactive SCHEME_CURRENT | Out-Null
+
+        $restoredSleep = $false
+        for ($i = 0; $i -lt 15; $i++) {
+            Start-Sleep -Milliseconds 250
+            $curSleep = Get-PowerSettingValues -SubGroup $SubSleep -Setting $StandbyIdleGuid
+            if ($null -ne $curSleep -and $curSleep.AC -eq 0 -and $curSleep.DC -eq 0) {
+                $restoredSleep = $true
+                break
+            }
+        }
+        if (-not $restoredSleep) {
+            Apply-SchemeGuards -Percent $MinPercent -GuardSleep $GuardModernStandby
+            throw "Live service self-test did not restore STANDBYIDLE DC to 0 within 3.75s."
+        }
+        Write-Host "[OK] Live self-test passed: service restored STANDBYIDLE DC back to 0."
+    }
+
+    Write-Host "[TEST] Probing live service restoration (CPMINCORES DC 50 -> 100)..."
+    powercfg /setdcvalueindex SCHEME_CURRENT $SubProcessor $CpMinCoresGuid 50 | Out-Null
+    powercfg /setactive SCHEME_CURRENT | Out-Null
+
+    $restoredParking = $false
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 250
+        $curCp = Get-PowerSettingValues -SubGroup $SubProcessor -Setting $CpMinCoresGuid
+        if ($null -ne $curCp -and $curCp.AC -ge 100 -and $curCp.DC -ge 100) {
+            $restoredParking = $true
+            break
+        }
+    }
+    if (-not $restoredParking) {
+        Apply-SchemeGuards -Percent $MinPercent -GuardSleep $GuardModernStandby
+        throw "Live service self-test did not restore CPMINCORES DC to 100 within 3.75s."
+    }
+    Write-Host "[OK] Live self-test passed: service restored CPMINCORES DC back to 100%."
 } elseif ($Mode -eq 'Auto') {
     Remove-GuardService
 }

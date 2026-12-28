@@ -138,6 +138,16 @@ show_status() {
     fi
 
     check_cpuidle_cstates
+
+    if [ -r /sys/power/mem_sleep ]; then
+        ms="$(cat /sys/power/mem_sleep 2>/dev/null || echo '')"
+        echo "mem_sleep: $ms"
+        case "$ms" in
+            *'[s2idle]'*)
+                echo "[WARN] s2idle (S0ix) is active. Like Windows S0 Modern Standby, s2idle can drop Core 3 voltage below safe levels; use Hibernate or offline the defective core (cpu6/cpu7) if suspend is needed."
+                ;;
+        esac
+    fi
 }
 
 require_root() {

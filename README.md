@@ -56,7 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/bekxkan/legion-6800h-stability/main
   ```
 * Дополнительные параметры `windows\install.ps1`:
   * `-MinPercent 80` — минимальный порог состояния процессора в процентах (`50..100`).
-  * `-Mode Auto | Policy | Service | Both` — режим работы (`Auto` сначала проверяет эффективность Policy на `Pro/Enterprise` и при необходимости запускает нативную службу `LegionPowerGuard`).
+  * `-Mode Auto | Policy | Service | Both` — режим работы (`Auto` при активной защите Modern Standby ставит нативную службу `LegionPowerGuard`, поскольку Policy не защищает `STANDBYIDLE`/`VIDEOIDLE`/`CPMINCORES`).
+  * `-NoSleepGuard` — отключить защиту от S0 Modern Standby (оставляет только `PROCTHROTTLEMIN` и `CPMINCORES`).
 
 ### Linux
 ```sh
@@ -76,9 +77,13 @@ sudo sh ./install.sh --uninstall
 1. **BIOS / NVRAM (`Global C-state Control = Disabled`)** — отключает глубокий сон `C3/CC6` в прошивке материнской платы. Сохраняется при переустановке Windows и Linux, но может сброситься при обновлении или сбросе BIOS.
 2. **Уровень ОС (этот репозиторий):**
    * **Windows:**
-     * На `Pro / Enterprise / Education` сначала проверяется политика `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\893dee8e-2bef-41e0-89c6-b55d0929964c`.
-     * Если политика не блокирует понижение `PROCTHROTTLEMIN` (на Windows 11 Pro Build 26300 политика не блокирует `powercfg`) или установлена редакция `Home`, скрипт **локально компилирует** мини-службу из открытого [windows/LegionPowerGuard.cs](windows/LegionPowerGuard.cs) с помощью встроенного `csc.exe` (.NET Framework 4.x) — без готовых `.exe` и предупреждений SmartScreen.
-     * Служба `LegionPowerGuard` работает без поллинга (**0% CPU в простое**): подписывается на Win32 `PowerSettingRegisterNotification`, `RegNotifyChangeKeyValue` (ветка схем питания) и события пробуждения/питания, мгновенно возвращая `PROCTHROTTLEMIN >= 80%` при любом сбросе (`Fn+Q`, Lenovo Vantage, `powercfg`, драйвер AMD).
+     * На `Pro / Enterprise / Education` при `-NoSleepGuard` сначала проверяется политика `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\893dee8e-2bef-41e0-89c6-b55d0929964c`.
+     * По умолчанию (и на `Home`, или если политика не блокирует понижение `PROCTHROTTLEMIN`) скрипт **локально компилирует** мини-службу из открытого [windows/LegionPowerGuard.cs](windows/LegionPowerGuard.cs) с помощью встроенного `csc.exe` (.NET Framework 4.x) — без готовых `.exe` и предупреждений SmartScreen.
+     * Служба `LegionPowerGuard` работает без поллинга (**0% CPU в простое**): подписывается на Win32 `PowerSettingRegisterNotification`, `RegNotifyChangeKeyValue` (ветка схем питания) и события пробуждения/питания, мгновенно удерживая на всех схемах питания (от сети и батареи):
+       * `PROCTHROTTLEMIN >= 80%` — минимальное состояние процессора;
+       * `CPMINCORES = 100%` — запрет парковки ядер (на AC и DC);
+       * **Блокировку S0 Modern Standby** (именно уход в S0 Modern Standby на батарее обходил `PROCTHROTTLEMIN=80%` и вызывал BSOD `0xA` на Core 3): `STANDBYIDLE=0`, `UNATTENDSLEEP=0`, `ALLOWSTANDBY=0`, `VIDEOIDLE=0`, `VIDEOCONLOCK=0`, переназначение действий «Сон» для кнопок/крышки/меню на «Гибернацию» (сохраняя `LIDACTION=Do Nothing` и `Shut Down` нетронутыми), скрытие пункта «Сон» в меню «Пуск», включение гибернации и безопасный порог критического разряда батареи (`BATLEVELCRIT DC = 7%` → Hibernate).
+     * > **Почему не используется `PlatformAoAcOverride=0`?** Принудительное отключение S0 на уровне ACPI на S0-only прошивке Lenovo Legion ранее приводило к чёрным экранам; вместо этого используются штатные настройки `powrprof.dll` / `powercfg` и гибернация.
    * **Linux:**
      * Чистый POSIX `sh` скрипт без зависимостей от `bash`/`python`/`systemd`.
      * Ставит `/usr/local/sbin/legion-power-floor`, `udev`-правило `99-legion-power-floor.rules` (реакция на старт CPU и переключение AC/батареи) и хук под обнаруженную init-систему + обработчик выхода из сна.
