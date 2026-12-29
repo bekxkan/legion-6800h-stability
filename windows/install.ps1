@@ -25,7 +25,15 @@ $CscPath = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 $SubProcessor = 'SUB_PROCESSOR'
 $ProcMinAlias = 'PROCTHROTTLEMIN'
+$ProcMin1Guid = '893dee8e-2bef-41e0-89c6-b55d0929964d'
+$ProcMin2Guid = '893dee8e-2bef-41e0-89c6-b55d0929964e'
 $CpMinCoresGuid = '0cc5b647-c1df-4637-891a-dec35c318583'
+$SubEnergySaver = 'SUB_ENERGYSAVER'
+$EsBattThresholdGuid = 'e69653ca-cf7f-4f05-aa73-cb833fa90ad4'
+$EsPolicyGuid = '5c5bb349-ad29-4ee2-9d0b-2b25270f7a81'
+$OverlayBetterBatteryGuid = '961cc777-2547-4f9d-8174-7d86181b8a7a'
+$OverlayMaxPerfGuid = 'ded574b5-45a0-4f42-8737-46345c09c238'
+$OverlayHighPerfGuid = '3af9b8d9-7c97-431d-ad78-34a8bfea439f'
 $SubSleep = 'SUB_SLEEP'
 $StandbyIdleGuid = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'
 $UnattendSleepGuid = '7bc4a2f9-d8fc-4469-b07b-33eb785aaca0'
@@ -94,7 +102,17 @@ function Get-PowerSettingValues {
         [string]$SubGroup,
         [string]$Setting
     )
-    $out = (powercfg /qh $Scheme $SubGroup $Setting 2>$null | Out-String)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = (& powercfg /qh $Scheme $SubGroup $Setting 2>$null | Out-String)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($out)) {
+        return $null
+    }
     $hexMatches = [regex]::Matches($out, '0x[0-9a-fA-F]{8}')
     if ($hexMatches.Count -lt 2) {
         return $null
@@ -130,6 +148,24 @@ function Apply-SchemeGuards {
         $schemes += 'SCHEME_CURRENT'
     }
 
+    # Patch Windows 11 Power Mode overlay schemes (not listed by powercfg /list)
+    foreach ($ov in @($OverlayBetterBatteryGuid, $OverlayMaxPerfGuid, $OverlayHighPerfGuid)) {
+        $ovMin = Get-PowerSettingValues -Scheme $ov -SubGroup $SubProcessor -Setting $ProcMinAlias
+        if ($null -ne $ovMin) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            & powercfg /setacvalueindex $ov $SubProcessor $ProcMinAlias $Percent 2>$null | Out-Null
+            & powercfg /setdcvalueindex $ov $SubProcessor $ProcMinAlias $Percent 2>$null | Out-Null
+            $ErrorActionPreference = $prevEap
+        }
+        $ovCp = Get-PowerSettingValues -Scheme $ov -SubGroup $SubProcessor -Setting $CpMinCoresGuid
+        if ($null -ne $ovCp) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            & powercfg /setacvalueindex $ov $SubProcessor $CpMinCoresGuid 100 2>$null | Out-Null
+            & powercfg /setdcvalueindex $ov $SubProcessor $CpMinCoresGuid 100 2>$null | Out-Null
+            $ErrorActionPreference = $prevEap
+        }
+    }
+
     if ($GuardSleep) {
         powercfg /hibernate on | Out-Null
     }
@@ -139,7 +175,44 @@ function Apply-SchemeGuards {
         powercfg /setacvalueindex $g $SubProcessor $CpMinCoresGuid 100 | Out-Null
         powercfg /setdcvalueindex $g $SubProcessor $CpMinCoresGuid 100 | Out-Null
 
-        if ($GuardSleep) {
+        # Raise extra processor class minimums if present
+        foreach ($pmGuid in @($ProcMin1Guid, $ProcMin2Guid)) {
+            $pmCur = Get-PowerSettingValues -Scheme $g -SubGroup $SubProcessor -Setting $pmGuid
+            if ($null -ne $pmCur) {
+                $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+                & powercfg /setacvalueindex $g $SubProcessor $pmGuid $Percent 2>$null | Out-Null
+                & powercfg /setdcvalueindex $g $SubProcessor $pmGuid $Percent 2>$null | Out-Null
+                $ErrorActionPreference = $prevEap
+            }
+        }
+
+        # Disable automatic Windows Energy Saver (which activates Better Battery overlay at 30%)
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        & powercfg /setacvalueindex $g $SubEnergySaver $EsBattThresholdGuid 0 2>$null | Out-Null
+        & powercfg /setdcvalueindex $g $SubEnergySaver $EsBattThresholdGuid 0 2>$null | Out-Null
+        & powercfg /setacvalueindex $g $SubEnergySaver $EsPolicyGuid 0 2>$null | Out-Null
+        & powercfg /setdcvalueindex $g $SubEnergySaver $EsPolicyGuid 0 2>$null | Out-Null
+        $ErrorActionPreference = $prevEap
+
+        # Patch Windows 11 Power Mode overlay schemes (not listed by powercfg /list)
+    foreach ($ov in @($OverlayBetterBatteryGuid, $OverlayMaxPerfGuid, $OverlayHighPerfGuid)) {
+        $ovMin = Get-PowerSettingValues -Scheme $ov -SubGroup $SubProcessor -Setting $ProcMinAlias
+        if ($null -ne $ovMin) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            & powercfg /setacvalueindex $ov $SubProcessor $ProcMinAlias $Percent 2>$null | Out-Null
+            & powercfg /setdcvalueindex $ov $SubProcessor $ProcMinAlias $Percent 2>$null | Out-Null
+            $ErrorActionPreference = $prevEap
+        }
+        $ovCp = Get-PowerSettingValues -Scheme $ov -SubGroup $SubProcessor -Setting $CpMinCoresGuid
+        if ($null -ne $ovCp) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            & powercfg /setacvalueindex $ov $SubProcessor $CpMinCoresGuid 100 2>$null | Out-Null
+            & powercfg /setdcvalueindex $ov $SubProcessor $CpMinCoresGuid 100 2>$null | Out-Null
+            $ErrorActionPreference = $prevEap
+        }
+    }
+
+    if ($GuardSleep) {
             # Block all automatic S0 Modern Standby entry timers and standby permission
             foreach ($pair in @(
                 @($SubSleep, $StandbyIdleGuid),
@@ -187,6 +260,24 @@ function Apply-SchemeGuards {
                 powercfg /setdcvalueindex $g $SubBattery $BatLevelReserveGuid $newRes | Out-Null
                 powercfg /setdcvalueindex $g $SubBattery $BatLevelCritGuid 7 | Out-Null
             }
+        }
+    }
+
+    # Patch Windows 11 Power Mode overlay schemes (not listed by powercfg /list)
+    foreach ($ov in @($OverlayBetterBatteryGuid, $OverlayMaxPerfGuid, $OverlayHighPerfGuid)) {
+        $ovMin = Get-PowerSettingValues -Scheme $ov -SubGroup $SubProcessor -Setting $ProcMinAlias
+        if ($null -ne $ovMin) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            & powercfg /setacvalueindex $ov $SubProcessor $ProcMinAlias $Percent 2>$null | Out-Null
+            & powercfg /setdcvalueindex $ov $SubProcessor $ProcMinAlias $Percent 2>$null | Out-Null
+            $ErrorActionPreference = $prevEap
+        }
+        $ovCp = Get-PowerSettingValues -Scheme $ov -SubGroup $SubProcessor -Setting $CpMinCoresGuid
+        if ($null -ne $ovCp) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            & powercfg /setacvalueindex $ov $SubProcessor $CpMinCoresGuid 100 2>$null | Out-Null
+            & powercfg /setdcvalueindex $ov $SubProcessor $CpMinCoresGuid 100 2>$null | Out-Null
+            $ErrorActionPreference = $prevEap
         }
     }
 
@@ -268,7 +359,8 @@ function Show-Status {
     $cfgVal = if ($cfg) { $cfg.MinPercent } else { $null }
     $guardSleep = if ($cfg -and $null -ne $cfg.GuardModernStandby) { ([int]$cfg.GuardModernStandby -ne 0) } else { $true }
     $guardParking = if ($cfg -and $null -ne $cfg.GuardCoreParking) { ([int]$cfg.GuardCoreParking -ne 0) } else { $true }
-    Write-Host ("Config   : MinPercent={0}, GuardModernStandby={1}, GuardCoreParking={2}" -f ($(if ($cfgVal) { "$cfgVal%" } else { "not set" })), $guardSleep, $guardParking)
+    $guardEs = if ($cfg -and $null -ne $cfg.GuardEnergySaver) { ([int]$cfg.GuardEnergySaver -ne 0) } else { $true }
+    Write-Host ("Config   : MinPercent={0}, GuardModernStandby={1}, GuardCoreParking={2}, GuardEnergySaver={3}" -f ($(if ($cfgVal) { "$cfgVal%" } else { "not set" })), $guardSleep, $guardParking, $guardEs)
 
     $pol = Get-ItemProperty -Path $PolicyRegPath -ErrorAction SilentlyContinue
     if ($pol) {
@@ -303,6 +395,36 @@ function Show-Status {
             Write-Warning "Core parking is enabled (CPMINCORES < 100%)."
         }
     }
+
+    $esThr = Get-PowerSettingValues -SubGroup $SubEnergySaver -Setting $EsBattThresholdGuid
+    $esPol = Get-PowerSettingValues -SubGroup $SubEnergySaver -Setting $EsPolicyGuid
+    $esState = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' -Name EnergySaverState -ErrorAction SilentlyContinue).EnergySaverState
+    $ovMin = Get-PowerSettingValues -Scheme $OverlayBetterBatteryGuid -SubGroup $SubProcessor -Setting $ProcMinAlias
+    $ovCp  = Get-PowerSettingValues -Scheme $OverlayBetterBatteryGuid -SubGroup $SubProcessor -Setting $CpMinCoresGuid
+    $minTarget = if ($cfgVal) { [int]$cfgVal } else { 80 }
+    if ($esThr -and $esPol) {
+        Write-Host ("EnergySvr: ESBATTTHRESHOLD={0}/{1} ESPOLICY={2}/{3} EnergySaverState={4}" -f $esThr.AC, $esThr.DC, $esPol.AC, $esPol.DC, $esState)
+    }
+    if ($ovMin -or $ovCp) {
+        Write-Host ("Overlay  : 961cc777 PROCTHROTTLEMIN={0}/{1}% CPMINCORES={2}/{3}% (AC/DC)" -f ($(if ($ovMin) { $ovMin.AC } else { '?' })), ($(if ($ovMin) { $ovMin.DC } else { '?' })), ($(if ($ovCp) { $ovCp.AC } else { '?' })), ($(if ($ovCp) { $ovCp.DC } else { '?' })))
+    }
+    $esWarnings = @()
+    if ($esThr -and ($esThr.AC -ne 0 -or $esThr.DC -ne 0)) { $esWarnings += 'ESBATTTHRESHOLD!=0' }
+    if ($esPol -and ($esPol.AC -ne 0 -or $esPol.DC -ne 0)) { $esWarnings += 'ESPOLICY!=0' }
+    if ($ovMin -and ($ovMin.AC -lt $minTarget -or $ovMin.DC -lt $minTarget)) { $esWarnings += "Overlay961cc777.PROCTHROTTLEMIN<$minTarget" }
+    if ($ovCp  -and ($ovCp.AC  -lt 100 -or $ovCp.DC  -lt 100)) { $esWarnings += 'Overlay961cc777.CPMINCORES<100' }
+    if ($esWarnings.Count -gt 0) {
+        Write-Warning ("Energy Saver / Power Mode overlay exposure: " + ($esWarnings -join ', '))
+    } else {
+        Write-Host "[OK] Energy Saver & Power Mode overlays are protected."
+    }
+
+    try {
+        $pSamples = (Get-Counter '\Processor Information(_Total)\% Processor Performance', '\Processor Information(0,6)\% Processor Performance' -SampleInterval 1 -MaxSamples 1 -ErrorAction Stop).CounterSamples
+        $pTot = [math]::Round(($pSamples | Where-Object { $_.Path -like '*(_total)*' }).CookedValue, 1)
+        $pC3  = [math]::Round(($pSamples | Where-Object { $_.Path -like '*(0,6)*' }).CookedValue, 1)
+        Write-Host ("Perf     : Total={0}% | Core3(0,6)={1}%" -f $pTot, $pC3)
+    } catch {}
 
     $stby = Get-PowerSettingValues -SubGroup $SubSleep -Setting $StandbyIdleGuid
     $unat = Get-PowerSettingValues -SubGroup $SubSleep -Setting $UnattendSleepGuid
@@ -389,7 +511,7 @@ if ($Uninstall) {
     powercfg /setacvalueindex SCHEME_CURRENT $SubSleep $AllowStandbyGuid 1 | Out-Null
     powercfg /setdcvalueindex SCHEME_CURRENT $SubSleep $AllowStandbyGuid 1 | Out-Null
     powercfg /setactive SCHEME_CURRENT | Out-Null
-    Write-Host "[INFO] Restored ALLOWSTANDBY=1 on active scheme. Power scheme timeouts were left safe (run 'powercfg -restoredefaultschemes' to reset all defaults)."
+    Write-Host "[INFO] Restored ALLOWSTANDBY=1 on active scheme. Power scheme timeouts, Energy Saver, and overlay values can be reset via 'powercfg -restoredefaultschemes'."
     Write-Host "[DONE] Guard removed. Files in $InstallDir (if any remain) can be deleted manually."
     return
 }
@@ -404,6 +526,7 @@ New-Item -Path $ConfigRegPath -Force | Out-Null
 New-ItemProperty -Path $ConfigRegPath -Name 'MinPercent' -Value $MinPercent -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $ConfigRegPath -Name 'GuardModernStandby' -Value ([int]$GuardModernStandby) -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $ConfigRegPath -Name 'GuardCoreParking' -Value 1 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path $ConfigRegPath -Name 'GuardEnergySaver' -Value 1 -PropertyType DWord -Force | Out-Null
 
 $scriptPath = $MyInvocation.MyCommand.Path
 $scriptRoot = if ([string]::IsNullOrWhiteSpace($scriptPath)) { '' } else { Split-Path -Parent $scriptPath }
@@ -443,14 +566,8 @@ if ($Mode -eq 'Policy') {
     $usePolicy = $true
     $useService = $true
 } else {
-    if ($GuardModernStandby) {
-        # Policy only covers PROCTHROTTLEMIN, not STANDBYIDLE/VIDEOIDLE/CPMINCORES across schemes
-        $useService = $true
-    } elseif ($ed.SupportsPolicy) {
-        $usePolicy = $true
-    } else {
-        $useService = $true
-    }
+    # Policy only covers PROCTHROTTLEMIN, not overlays, Energy Saver, Core Parking, or Modern Standby.
+    $useService = $true
 }
 
 if ($usePolicy) {
@@ -578,6 +695,51 @@ if ($useService) {
         throw "Live service self-test did not restore CPMINCORES DC to 100 within 3.75s."
     }
     Write-Host "[OK] Live self-test passed: service restored CPMINCORES DC back to 100%."
+
+    Write-Host "[TEST] Probing live service restoration (ESBATTTHRESHOLD DC 20 -> 0)..."
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    & powercfg /setdcvalueindex SCHEME_CURRENT $SubEnergySaver $EsBattThresholdGuid 20 2>$null | Out-Null
+    & powercfg /setactive SCHEME_CURRENT | Out-Null
+    $ErrorActionPreference = $prevEap
+
+    $restoredEs = $false
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 250
+        $curEs = Get-PowerSettingValues -SubGroup $SubEnergySaver -Setting $EsBattThresholdGuid
+        if ($null -ne $curEs -and $curEs.AC -eq 0 -and $curEs.DC -eq 0) {
+            $restoredEs = $true
+            break
+        }
+    }
+    if (-not $restoredEs) {
+        Apply-SchemeGuards -Percent $MinPercent -GuardSleep $GuardModernStandby
+        throw "Live service self-test did not restore ESBATTTHRESHOLD DC to 0 within 3.75s."
+    }
+    Write-Host "[OK] Live self-test passed: service restored ESBATTTHRESHOLD DC back to 0."
+
+    $ovProbe = Get-PowerSettingValues -Scheme $OverlayBetterBatteryGuid -SubGroup $SubProcessor -Setting $ProcMinAlias
+    if ($null -ne $ovProbe) {
+        Write-Host "[TEST] Probing live service restoration (Overlay 961cc777 PROCTHROTTLEMIN DC $probeVal% -> $MinPercent%)..."
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        & powercfg /setdcvalueindex $OverlayBetterBatteryGuid $SubProcessor $ProcMinAlias $probeVal 2>$null | Out-Null
+        & powercfg /setactive SCHEME_CURRENT | Out-Null
+        $ErrorActionPreference = $prevEap
+
+        $restoredOv = $false
+        for ($i = 0; $i -lt 15; $i++) {
+            Start-Sleep -Milliseconds 250
+            $curOv = Get-PowerSettingValues -Scheme $OverlayBetterBatteryGuid -SubGroup $SubProcessor -Setting $ProcMinAlias
+            if ($null -ne $curOv -and $curOv.AC -ge $MinPercent -and $curOv.DC -ge $MinPercent) {
+                $restoredOv = $true
+                break
+            }
+        }
+        if (-not $restoredOv) {
+            Apply-SchemeGuards -Percent $MinPercent -GuardSleep $GuardModernStandby
+            throw "Live service self-test did not restore Overlay 961cc777 PROCTHROTTLEMIN DC to $MinPercent% within 3.75s."
+        }
+        Write-Host "[OK] Live self-test passed: service restored Overlay 961cc777 PROCTHROTTLEMIN DC back to >= $MinPercent%."
+    }
 } elseif ($Mode -eq 'Auto') {
     Remove-GuardService
 }

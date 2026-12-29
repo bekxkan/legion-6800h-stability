@@ -65,6 +65,7 @@ sudo sh ./install.sh
 sh ./install.sh --status
 sudo sh ./install.sh --min-pct 80
 sudo sh ./install.sh --min-khz 2560000
+sudo sh ./install.sh --offline-core 3 --no-sleep-guard   # опционально: отключить Core 3 и разрешить s2idle
 sudo sh ./install.sh --uninstall
 ```
 
@@ -79,15 +80,18 @@ sudo sh ./install.sh --uninstall
    * **Windows:**
      * На `Pro / Enterprise / Education` при `-NoSleepGuard` сначала проверяется политика `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\893dee8e-2bef-41e0-89c6-b55d0929964c`.
      * По умолчанию (и на `Home`, или если политика не блокирует понижение `PROCTHROTTLEMIN`) скрипт **локально компилирует** мини-службу из открытого [windows/LegionPowerGuard.cs](windows/LegionPowerGuard.cs) с помощью встроенного `csc.exe` (.NET Framework 4.x) — без готовых `.exe` и предупреждений SmartScreen.
-     * Служба `LegionPowerGuard` работает без поллинга (**0% CPU в простое**): подписывается на Win32 `PowerSettingRegisterNotification`, `RegNotifyChangeKeyValue` (ветка схем питания) и события пробуждения/питания, мгновенно удерживая на всех схемах питания (от сети и батареи):
-       * `PROCTHROTTLEMIN >= 80%` — минимальное состояние процессора;
+     * Служба `LegionPowerGuard` работает без поллинга (**0% CPU в простое**): подписывается на Win32 `PowerSettingRegisterNotification` (включая `POWER_SAVING_STATUS`), `RegNotifyChangeKeyValue` (ветка схем питания) и события пробуждения/питания, мгновенно удерживая на всех схемах питания (от сети и батареи) **и** в скрытых overlay-схемах Windows 11 (`Power Mode`):
+       * `PROCTHROTTLEMIN >= 80%` (`PROCTHROTTLEMIN1/2` если присутствуют) — минимальное состояние процессора;
        * `CPMINCORES = 100%` — запрет парковки ядер (на AC и DC);
+       * **Отключение автоматического Energy Saver и защиту Power Mode overlays** (при заряде <= 30% Windows включает `Energy Saver` → overlay `961cc777-2547-4f9d-8174-7d86181b8a7a` со встроенным `PROCTHROTTLEMIN=5%` и `CPMINCORES=25%`, который перекрывает схему Balanced и роняет частоту Core 3 до ~43%): выставляет `ESBATTTHRESHOLD=0`, `ESPOLICY=0`, а также патчит `PROCTHROTTLEMIN >= 80%` и `CPMINCORES = 100%` в overlay-схемах `961cc777-...`, `ded574b5-...` и `3af9b8d9-...`;
        * **Блокировку S0 Modern Standby** (именно уход в S0 Modern Standby на батарее обходил `PROCTHROTTLEMIN=80%` и вызывал BSOD `0xA` на Core 3): `STANDBYIDLE=0`, `UNATTENDSLEEP=0`, `ALLOWSTANDBY=0`, `VIDEOIDLE=0`, `VIDEOCONLOCK=0`, переназначение действий «Сон» для кнопок/крышки/меню на «Гибернацию» (сохраняя `LIDACTION=Do Nothing` и `Shut Down` нетронутыми), скрытие пункта «Сон» в меню «Пуск», включение гибернации и безопасный порог критического разряда батареи (`BATLEVELCRIT DC = 7%` → Hibernate).
      * > **Почему не используется `PlatformAoAcOverride=0`?** Принудительное отключение S0 на уровне ACPI на S0-only прошивке Lenovo Legion ранее приводило к чёрным экранам; вместо этого используются штатные настройки `powrprof.dll` / `powercfg` и гибернация.
    * **Linux:**
      * Чистый POSIX `sh` скрипт без зависимостей от `bash`/`python`/`systemd`.
      * Ставит `/usr/local/sbin/legion-power-floor`, `udev`-правило `99-legion-power-floor.rules` (реакция на старт CPU и переключение AC/батареи) и хук под обнаруженную init-систему + обработчик выхода из сна.
      * Удерживает `scaling_min_freq >= 80%` от базовой частоты (~`2560 MHz` для Ryzen 7 6800H) для всех потоков.
+     * **По умолчанию блокирует `s2idle` (S0ix)** через drop-in файлы `/etc/systemd/sleep.conf.d/99-legion-no-s2idle.conf` и `/etc/systemd/logind.conf.d/99-legion-no-s2idle.conf` (и `/etc/elogind/sleep.conf.d/...` при наличии `elogind`), оставляя гибернацию включённой; отключается флагом `--no-sleep-guard`.
+     * Опционально поддерживает `--offline-core <N>` (например, `--offline-core 3` — отключает `cpu6`/`cpu7` на старте и после сна, полностью убирая сбои даже с `s2idle`; в этом случае можно передать `--no-sleep-guard`). `--uninstall` автоматически возвращает ядро в онлайн и удаляет drop-in файлы.
 
 ---
 

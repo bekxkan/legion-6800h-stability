@@ -34,7 +34,17 @@ namespace LegionStability
 
         private static readonly Guid GUID_SUB_PROCESSOR = new Guid("54533251-82be-4824-96c1-47b60b740d00");
         private static readonly Guid GUID_PROCTHROTTLEMIN = new Guid("893dee8e-2bef-41e0-89c6-b55d0929964c");
+        private static readonly Guid GUID_PROCTHROTTLEMIN1 = new Guid("893dee8e-2bef-41e0-89c6-b55d0929964d");
+        private static readonly Guid GUID_PROCTHROTTLEMIN2 = new Guid("893dee8e-2bef-41e0-89c6-b55d0929964e");
         private static readonly Guid GUID_CPMINCORES = new Guid("0cc5b647-c1df-4637-891a-dec35c318583");
+
+        private static readonly Guid GUID_SUB_ENERGYSAVER = new Guid("de830923-a562-41af-a086-e3a2c6bad2da");
+        private static readonly Guid GUID_ESBATTTHRESHOLD = new Guid("e69653ca-cf7f-4f05-aa73-cb833fa90ad4");
+        private static readonly Guid GUID_ESPOLICY = new Guid("5c5bb349-ad29-4ee2-9d0b-2b25270f7a81");
+
+        private static readonly Guid GUID_OVERLAY_BETTER_BATTERY = new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a");
+        private static readonly Guid GUID_OVERLAY_MAX_PERF = new Guid("ded574b5-45a0-4f42-8737-46345c09c238");
+        private static readonly Guid GUID_OVERLAY_HIGH_PERF = new Guid("3af9b8d9-7c97-431d-ad78-34a8bfea439f");
 
         private static readonly Guid GUID_SUB_SLEEP = new Guid("238c9fa8-0aad-41ed-83f4-97be242c8f20");
         private static readonly Guid GUID_STANDBYIDLE = new Guid("29f6c1db-86da-48c5-9fdb-f2b67b1f44da");
@@ -57,6 +67,7 @@ namespace LegionStability
 
         private static readonly Guid GUID_POWERSCHEME_PERSONALITY = new Guid("245d8541-3943-4422-b025-13a784f679b7");
         private static readonly Guid GUID_ACDC_POWER_SOURCE = new Guid("5d3e9a59-e9d5-4b00-a6bd-ff34ff516548");
+        private static readonly Guid GUID_POWER_SAVING_STATUS = new Guid("e00958c0-c213-4ace-ac77-fecced2eeea5");
 
         [StructLayout(LayoutKind.Sequential)]
         private struct DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
@@ -81,6 +92,10 @@ namespace LegionStability
         private static extern uint PowerGetActiveScheme(
             IntPtr userRootPowerKey,
             out IntPtr activePolicyGuid);
+
+        [DllImport("powrprof.dll", SetLastError = true)]
+        private static extern uint PowerGetEffectiveOverlayScheme(
+            out Guid effectiveOverlayGuid);
 
         [DllImport("powrprof.dll", SetLastError = true)]
         private static extern uint PowerSetActiveScheme(
@@ -158,6 +173,7 @@ namespace LegionStability
         private DeviceNotifyCallbackRoutine _pinnedCallback;
         private IntPtr _personalityRegHandle = IntPtr.Zero;
         private IntPtr _acdcRegHandle = IntPtr.Zero;
+        private IntPtr _energySaverRegHandle = IntPtr.Zero;
         private Thread _regWatchThread;
 
         public LegionPowerGuardService()
@@ -175,6 +191,7 @@ namespace LegionStability
                 uint target = ReadConfiguredMinPercent();
                 bool guardSleep = ReadConfiguredBool("GuardModernStandby", true);
                 bool guardCoreParking = ReadConfiguredBool("GuardCoreParking", true);
+                bool guardEnergySaver = ReadConfiguredBool("GuardEnergySaver", true);
                 if (args.Length > 1)
                 {
                     uint parsed;
@@ -186,14 +203,14 @@ namespace LegionStability
 
                 if (cmd == "--apply-once")
                 {
-                    int changed = EnforceAllSchemes(target, guardSleep, guardCoreParking, true, "cli-apply-once");
-                    Console.WriteLine("Applied MinPercent=" + target + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking + " (schemes updated: " + changed + ")");
+                    int changed = EnforceAllSchemes(target, guardSleep, guardCoreParking, guardEnergySaver, true, "cli-apply-once");
+                    Console.WriteLine("Applied MinPercent=" + target + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking + " GuardEnergySaver=" + guardEnergySaver + " (schemes updated: " + changed + ")");
                     return 0;
                 }
 
                 if (cmd == "--check")
                 {
-                    return PrintAndVerifyStatus(target, guardSleep, guardCoreParking);
+                    return PrintAndVerifyStatus(target, guardSleep, guardCoreParking, guardEnergySaver);
                 }
             }
 
@@ -206,13 +223,15 @@ namespace LegionStability
             uint minPct = ReadConfiguredMinPercent();
             bool guardSleep = ReadConfiguredBool("GuardModernStandby", true);
             bool guardCoreParking = ReadConfiguredBool("GuardCoreParking", true);
-            WriteLog("Service starting (MinPercent=" + minPct + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking + ")");
+            bool guardEnergySaver = ReadConfiguredBool("GuardEnergySaver", true);
+            WriteLog("Service starting (MinPercent=" + minPct + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking + " GuardEnergySaver=" + guardEnergySaver + ")");
 
             SafeEnforce("startup");
 
             _pinnedCallback = new DeviceNotifyCallbackRoutine(OnPowerSettingNotification);
             RegisterNotification(GUID_POWERSCHEME_PERSONALITY, ref _personalityRegHandle, "POWERSCHEME_PERSONALITY");
             RegisterNotification(GUID_ACDC_POWER_SOURCE, ref _acdcRegHandle, "ACDC_POWER_SOURCE");
+            RegisterNotification(GUID_POWER_SAVING_STATUS, ref _energySaverRegHandle, "POWER_SAVING_STATUS");
 
             _stopEvent.Reset();
             _regWatchThread = new Thread(RegistryWatcherLoop);
@@ -228,6 +247,7 @@ namespace LegionStability
 
             UnregisterNotification(ref _personalityRegHandle);
             UnregisterNotification(ref _acdcRegHandle);
+            UnregisterNotification(ref _energySaverRegHandle);
 
             if (_regWatchThread != null && _regWatchThread.IsAlive)
             {
@@ -359,7 +379,8 @@ namespace LegionStability
                     uint minPct = ReadConfiguredMinPercent();
                     bool guardSleep = ReadConfiguredBool("GuardModernStandby", true);
                     bool guardCoreParking = ReadConfiguredBool("GuardCoreParking", true);
-                    EnforceAllSchemes(minPct, guardSleep, guardCoreParking, false, reason);
+                    bool guardEnergySaver = ReadConfiguredBool("GuardEnergySaver", true);
+                    EnforceAllSchemes(minPct, guardSleep, guardCoreParking, guardEnergySaver, false, reason);
                 }
                 catch (Exception ex)
                 {
@@ -568,7 +589,7 @@ namespace LegionStability
             return modified;
         }
 
-        private static int EnforceAllSchemes(uint minPct, bool guardSleep, bool guardCoreParking, bool logNoop, string reason)
+        private static int EnforceAllSchemes(uint minPct, bool guardSleep, bool guardCoreParking, bool guardEnergySaver, bool logNoop, string reason)
         {
             Guid activeScheme = GetActiveSchemeGuid();
             List<Guid> schemes = EnumerateSchemes();
@@ -585,10 +606,18 @@ namespace LegionStability
                 List<string> changes = new List<string>();
 
                 EnforceFloorSetting(scheme, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, minPct, true, "PROCTHROTTLEMIN", changes);
+                EnforceFloorSetting(scheme, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN1, minPct, false, "PROCTHROTTLEMIN1", changes);
+                EnforceFloorSetting(scheme, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN2, minPct, false, "PROCTHROTTLEMIN2", changes);
 
                 if (guardCoreParking)
                 {
                     EnforceFloorSetting(scheme, GUID_SUB_PROCESSOR, GUID_CPMINCORES, 100, false, "CPMINCORES", changes);
+                }
+
+                if (guardEnergySaver)
+                {
+                    EnforceExactSetting(scheme, GUID_SUB_ENERGYSAVER, GUID_ESBATTTHRESHOLD, 0, "ESBATTTHRESHOLD", changes);
+                    EnforceExactSetting(scheme, GUID_SUB_ENERGYSAVER, GUID_ESPOLICY, 0, "ESPOLICY", changes);
                 }
 
                 if (guardSleep)
@@ -619,6 +648,29 @@ namespace LegionStability
                 }
             }
 
+            // Guard Windows 11 Power Mode overlay schemes (not returned by PowerEnumerate).
+            if (guardEnergySaver)
+            {
+                Guid[] overlays = new Guid[] { GUID_OVERLAY_BETTER_BATTERY, GUID_OVERLAY_MAX_PERF, GUID_OVERLAY_HIGH_PERF };
+                foreach (Guid ov in overlays)
+                {
+                    List<string> ovChanges = new List<string>();
+                    EnforceFloorSetting(ov, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, minPct, false, "PROCTHROTTLEMIN", ovChanges);
+                    EnforceFloorSetting(ov, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN1, minPct, false, "PROCTHROTTLEMIN1", ovChanges);
+                    EnforceFloorSetting(ov, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN2, minPct, false, "PROCTHROTTLEMIN2", ovChanges);
+                    if (guardCoreParking)
+                    {
+                        EnforceFloorSetting(ov, GUID_SUB_PROCESSOR, GUID_CPMINCORES, 100, false, "CPMINCORES", ovChanges);
+                    }
+                    if (ovChanges.Count > 0)
+                    {
+                        updatedCount++;
+                        activeSchemeModified = true;
+                        WriteLog("Restored (" + reason + ") overlay=" + ov + " " + string.Join(" ", ovChanges.ToArray()));
+                    }
+                }
+            }
+
             if (activeSchemeModified && activeScheme != Guid.Empty)
             {
                 Guid act = activeScheme;
@@ -630,7 +682,7 @@ namespace LegionStability
             }
             else if (logNoop)
             {
-                WriteLog("Checked (" + reason + "): all " + schemes.Count + " scheme(s) compliant (MinPercent=" + minPct + "%, GuardModernStandby=" + guardSleep + ", GuardCoreParking=" + guardCoreParking + ")");
+                WriteLog("Checked (" + reason + "): all " + schemes.Count + " scheme(s) + overlays compliant (MinPercent=" + minPct + "%, GuardModernStandby=" + guardSleep + ", GuardCoreParking=" + guardCoreParking + ", GuardEnergySaver=" + guardEnergySaver + ")");
             }
 
             return updatedCount;
@@ -647,7 +699,7 @@ namespace LegionStability
             return rcAc == ERROR_SUCCESS && rcDc == ERROR_SUCCESS;
         }
 
-        private static int PrintAndVerifyStatus(uint minPct, bool guardSleep, bool guardCoreParking)
+        private static int PrintAndVerifyStatus(uint minPct, bool guardSleep, bool guardCoreParking, bool guardEnergySaver)
         {
             Guid active = GetActiveSchemeGuid();
             if (active == Guid.Empty)
@@ -656,7 +708,7 @@ namespace LegionStability
                 return 2;
             }
 
-            Console.WriteLine("ActiveScheme=" + active + " TargetMin>=" + minPct + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking);
+            Console.WriteLine("ActiveScheme=" + active + " TargetMin>=" + minPct + "% GuardModernStandby=" + guardSleep + " GuardCoreParking=" + guardCoreParking + " GuardEnergySaver=" + guardEnergySaver);
             bool ok = true;
             uint ac, dc, rcAc, rcDc;
 
@@ -672,6 +724,47 @@ namespace LegionStability
                 if ((rcAc == ERROR_SUCCESS && ac < 100) || (rcDc == ERROR_SUCCESS && dc < 100))
                 {
                     ok = false;
+                }
+            }
+
+            if (guardEnergySaver)
+            {
+                CheckSetting(active, GUID_SUB_ENERGYSAVER, GUID_ESBATTTHRESHOLD, "ESBATTTHRESHOLD", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac != 0) || (rcDc == ERROR_SUCCESS && dc != 0))
+                {
+                    ok = false;
+                }
+
+                CheckSetting(active, GUID_SUB_ENERGYSAVER, GUID_ESPOLICY, "ESPOLICY", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac != 0) || (rcDc == ERROR_SUCCESS && dc != 0))
+                {
+                    ok = false;
+                }
+
+                Guid effOv = Guid.Empty;
+                try
+                {
+                    uint ovRc = PowerGetEffectiveOverlayScheme(out effOv);
+                    Console.WriteLine("EffectiveOverlay=" + effOv + " (rc=" + ovRc + ")");
+                }
+                catch
+                {
+                    Console.WriteLine("EffectiveOverlay=unavailable");
+                }
+
+                CheckSetting(GUID_OVERLAY_BETTER_BATTERY, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, "OVERLAY_961CC777.PROCTHROTTLEMIN", out ac, out dc, out rcAc, out rcDc);
+                if ((rcAc == ERROR_SUCCESS && ac < minPct) || (rcDc == ERROR_SUCCESS && dc < minPct))
+                {
+                    ok = false;
+                }
+
+                if (guardCoreParking)
+                {
+                    CheckSetting(GUID_OVERLAY_BETTER_BATTERY, GUID_SUB_PROCESSOR, GUID_CPMINCORES, "OVERLAY_961CC777.CPMINCORES", out ac, out dc, out rcAc, out rcDc);
+                    if ((rcAc == ERROR_SUCCESS && ac < 100) || (rcDc == ERROR_SUCCESS && dc < 100))
+                    {
+                        ok = false;
+                    }
                 }
             }
 

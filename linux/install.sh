@@ -3,12 +3,17 @@ set -eu
 
 MIN_PCT=80
 MIN_KHZ=""
+GUARD_S2IDLE=1
+OFFLINE_CORE=""
 ACTION="install"
 
 CONF_FILE="/etc/default/legion-power-floor"
 HELPER_BIN="/usr/local/sbin/legion-power-floor"
 UDEV_RULE="/etc/udev/rules.d/99-legion-power-floor.rules"
 SYSTEMD_UNIT="/etc/systemd/system/legion-power-floor.service"
+SYSTEMD_SLEEP_CONF="/etc/systemd/sleep.conf.d/99-legion-no-s2idle.conf"
+SYSTEMD_LOGIND_CONF="/etc/systemd/logind.conf.d/99-legion-no-s2idle.conf"
+ELOGIND_SLEEP_CONF="/etc/elogind/sleep.conf.d/99-legion-no-s2idle.conf"
 OPENRC_LOCAL="/etc/local.d/99-legion-power-floor.start"
 RC_LOCAL="/etc/rc.local"
 CRON_FILE="/etc/cron.d/legion-power-floor"
@@ -19,8 +24,10 @@ usage() {
 Usage: install.sh [OPTIONS]
   --min-pct <50..100>   Minimum frequency as % of base_frequency (default: 80)
   --min-khz <kHz>       Explicit minimum scaling frequency in kHz (overrides --min-pct)
-  --status              Show current CPU min frequencies, hooks, and BIOS C-state status
-  --uninstall           Remove all installed hooks and helper scripts
+  --no-sleep-guard      Do not block s2idle suspend (default: block s2idle, allow Hibernate)
+  --offline-core <N>    Optional physical core ID to offline (e.g. 3 -> cpu6/cpu7). N >= 1.
+  --status              Show current CPU min frequencies, hooks, sleep guard, and BIOS C-state status
+  --uninstall           Remove all installed hooks, drop-ins, and helper scripts (re-onlines offlined core)
   -h, --help            Show this help
 EOF
 }
@@ -35,6 +42,15 @@ while [ $# -gt 0 ]; do
         --min-khz)
             [ $# -ge 2 ] || { echo "Missing value for --min-khz" >&2; exit 2; }
             MIN_KHZ="$2"
+            shift 2
+            ;;
+        --no-sleep-guard)
+            GUARD_S2IDLE=0
+            shift
+            ;;
+        --offline-core)
+            [ $# -ge 2 ] || { echo "Missing value for --offline-core" >&2; exit 2; }
+            OFFLINE_CORE="$2"
             shift 2
             ;;
         --status)
@@ -68,6 +84,15 @@ if [ -n "$MIN_KHZ" ]; then
     case "$MIN_KHZ" in
         ''|*[!0-9]*) echo "Invalid --min-khz: $MIN_KHZ" >&2; exit 2 ;;
     esac
+fi
+if [ -n "$OFFLINE_CORE" ]; then
+    case "$OFFLINE_CORE" in
+        ''|*[!0-9]*) echo "Invalid --offline-core: $OFFLINE_CORE" >&2; exit 2 ;;
+    esac
+    if [ "$OFFLINE_CORE" -lt 1 ]; then
+        echo "--offline-core must be >= 1 (cannot offline core 0)" >&2
+        exit 2
+    fi
 fi
 
 detect_init() {
@@ -139,12 +164,41 @@ show_status() {
 
     check_cpuidle_cstates
 
+    sleep_guard_present=0
+    if [ -f "$SYSTEMD_SLEEP_CONF" ] || [ -f "$ELOGIND_SLEEP_CONF" ]; then
+        sleep_guard_present=1
+        echo "SleepGrd : enabled (s2idle blocked via sleep.conf.d; Hibernate allowed)"
+    else
+        echo "SleepGrd : not installed"
+    fi
+
+    offline_list=""
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+        [ -f "$cpu/online" ] || continue
+        if [ "$(cat "$cpu/online" 2>/dev/null || echo 1)" = "0" ]; then
+            offline_list="$offline_list $(basename "$cpu")"
+        fi
+    done
+    cfg_offline=""
+    if [ -f "$CONF_FILE" ]; then
+        cfg_offline="$(sed -n 's/^OFFLINE_CORE=//p' "$CONF_FILE" 2>/dev/null | head -n 1)"
+    fi
+    if [ -n "$cfg_offline" ] || [ -n "$offline_list" ]; then
+        echo "OfflCore : configured=${cfg_offline:-none} | offline_cpus:${offline_list:- none}"
+    else
+        echo "OfflCore : none (all cores online)"
+    fi
+
     if [ -r /sys/power/mem_sleep ]; then
         ms="$(cat /sys/power/mem_sleep 2>/dev/null || echo '')"
         echo "mem_sleep: $ms"
         case "$ms" in
             *'[s2idle]'*)
-                echo "[WARN] s2idle (S0ix) is active. Like Windows S0 Modern Standby, s2idle can drop Core 3 voltage below safe levels; use Hibernate or offline the defective core (cpu6/cpu7) if suspend is needed."
+                if [ "$sleep_guard_present" -eq 0 ] && [ -z "$offline_list" ]; then
+                    echo "[WARN] s2idle (S0ix) is active and unguarded. Like Windows S0 Modern Standby, s2idle can drop Core 3 voltage below safe levels; re-run install.sh without --no-sleep-guard or use --offline-core 3."
+                else
+                    echo "[OK] s2idle risk mitigated (sleep guard=$sleep_guard_present, offline_cpus:${offline_list:- none})."
+                fi
                 ;;
         esac
     fi
@@ -177,12 +231,73 @@ remove_sleep_hooks() {
     done
 }
 
+install_s2idle_guard() {
+    if [ -d /etc/systemd ]; then
+        mkdir -p /etc/systemd/sleep.conf.d /etc/systemd/logind.conf.d
+        cat > "$SYSTEMD_SLEEP_CONF" <<'EOF'
+# Managed by legion-6800h-stability: block s2idle (S0ix), allow Hibernate
+[Sleep]
+AllowSuspend=no
+AllowHybridSleep=no
+AllowSuspendThenHibernate=no
+AllowHibernation=yes
+EOF
+        chmod 0644 "$SYSTEMD_SLEEP_CONF"
+        cat > "$SYSTEMD_LOGIND_CONF" <<'EOF'
+# Managed by legion-6800h-stability: prevent lid/idle from entering s2idle
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+IdleAction=ignore
+EOF
+        chmod 0644 "$SYSTEMD_LOGIND_CONF"
+        echo "[INFO] Installed systemd sleep/logind drop-ins (sleep.conf.d applies immediately; logind.conf.d applies after reboot)."
+    fi
+    if [ -d /etc/elogind ]; then
+        mkdir -p /etc/elogind/sleep.conf.d
+        cat > "$ELOGIND_SLEEP_CONF" <<'EOF'
+# Managed by legion-6800h-stability: block s2idle (S0ix), allow Hibernate
+[Sleep]
+AllowSuspend=no
+AllowHybridSleep=no
+AllowSuspendThenHibernate=no
+AllowHibernation=yes
+EOF
+        chmod 0644 "$ELOGIND_SLEEP_CONF"
+    fi
+}
+
+remove_s2idle_guard() {
+    rm -f "$SYSTEMD_SLEEP_CONF" "$SYSTEMD_LOGIND_CONF" "$ELOGIND_SLEEP_CONF"
+}
+
+reonline_saved_core() {
+    saved_core=""
+    if [ -f "$CONF_FILE" ]; then
+        saved_core="$(sed -n 's/^OFFLINE_CORE=//p' "$CONF_FILE" 2>/dev/null | head -n 1)"
+    fi
+    if [ -n "$saved_core" ]; then
+        for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+            bn="$(basename "$cpu")"
+            [ "$bn" = "cpu0" ] && continue
+            [ -f "$cpu/online" ] || continue
+            [ "$(cat "$cpu/online" 2>/dev/null || echo 1)" = "0" ] || continue
+            # Note: offline CPUs may omit topology/core_id, so re-online any matching siblings or fallback to bringing all offline CPUs back on uninstall
+            echo 1 > "$cpu/online" 2>/dev/null || true
+        done
+        echo "[INFO] Re-onlined CPU(s) after removing OFFLINE_CORE=$saved_core."
+    fi
+}
+
 do_uninstall() {
     require_root
     echo "=== Uninstalling Legion 6800H Linux Stability Guard ==="
     if command -v systemctl >/dev/null 2>&1 && [ -f "$SYSTEMD_UNIT" ]; then
         systemctl disable --now legion-power-floor.service >/dev/null 2>&1 || true
     fi
+    reonline_saved_core
+    remove_s2idle_guard
     rm -f "$SYSTEMD_UNIT" "$OPENRC_LOCAL" "$CRON_FILE" "$UDEV_RULE" "$HELPER_BIN" "$CONF_FILE"
     remove_sleep_hooks
     if [ -f "$RC_LOCAL" ]; then
@@ -205,6 +320,8 @@ do_install() {
     cat > "$CONF_FILE" <<EOF
 MIN_PCT=$MIN_PCT
 MIN_KHZ=$MIN_KHZ
+GUARD_S2IDLE=$GUARD_S2IDLE
+OFFLINE_CORE=$OFFLINE_CORE
 EOF
     chmod 0644 "$CONF_FILE"
 
@@ -214,7 +331,26 @@ set -eu
 
 MIN_PCT=80
 MIN_KHZ=""
+GUARD_S2IDLE=1
+OFFLINE_CORE=""
 [ -f /etc/default/legion-power-floor ] && . /etc/default/legion-power-floor
+
+# Optional: offline a specific defective physical core (never cpu0)
+if [ -n "$OFFLINE_CORE" ]; then
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+        [ -d "$cpu" ] || continue
+        bn="$(basename "$cpu")"
+        [ "$bn" = "cpu0" ] && continue
+        [ -r "$cpu/topology/core_id" ] || continue
+        [ -w "$cpu/online" ] || continue
+        cid="$(cat "$cpu/topology/core_id" 2>/dev/null || echo '')"
+        if [ "$cid" = "$OFFLINE_CORE" ]; then
+            if [ "$(cat "$cpu/online" 2>/dev/null || echo 1)" = "1" ]; then
+                printf '0\n' > "$cpu/online" 2>/dev/null || true
+            fi
+        fi
+    done
+fi
 
 for pol in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -d "$pol" ] || continue
@@ -244,6 +380,12 @@ for pol in /sys/devices/system/cpu/cpufreq/policy*; do
 done
 EOF
     chmod 0755 "$HELPER_BIN"
+
+    if [ "$GUARD_S2IDLE" -eq 1 ]; then
+        install_s2idle_guard
+    else
+        remove_s2idle_guard
+    fi
 
     cat > "$UDEV_RULE" <<EOF
 # Re-apply CPU minimum frequency floor on AC/battery switch or CPU hotplug
